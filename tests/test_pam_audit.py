@@ -174,3 +174,66 @@ def test_missing_target_raises_and_cli_reports_error(
         audit_target(str(missing))
     assert main([str(missing)]) == 1
     assert "error: path does not exist" in capsys.readouterr().err
+
+
+def test_pam_exec_options_and_missing_command() -> None:
+    text = """\
+session optional pam_exec.so seteuid /tmp/helper.sh
+session optional pam_exec.so quiet log=/tmp/x /usr/local/bin/helper
+session optional pam_exec.so seteuid quiet
+session optional pam_exec.so type=account /dev/shm/hook
+"""
+    result = audit_text(text, "exec", "exec")
+    pairs = [(finding.line, finding.code, finding.severity) for finding in result.findings]
+    assert pairs == [
+        (1, "pam-exec-tmp", "high"),
+        (4, "pam-exec-tmp", "high"),
+        (2, "pam-exec", "medium"),
+        (3, "pam-exec", "medium"),
+    ]
+    assert "/tmp/helper.sh" in result.findings[0].message
+    assert result.findings[2].message == "pam_exec.so runs an external program"
+    assert result.findings[3].message == "pam_exec.so has no command argument"
+
+
+def test_pam_env_tally_crypt_and_faillock() -> None:
+    text = """\
+account required pam_env.so user_readenv=1 envfile=/tmp/env:/etc/security/pam_env.conf
+account required pam_env.so user_readenv=0 envfile=/etc/security/pam_env.conf
+auth required pam_tally.so
+password required pam_unix.so bigcrypt
+account required pam_faillock.so deny=0
+account required pam_faillock.so deny=abc
+account required pam_faillock.so deny=5
+"""
+    result = audit_text(text, "env", "env")
+    pairs = [(finding.line, finding.code, finding.severity) for finding in result.findings]
+    assert (1, "pam-env-user-readenv", "medium") in pairs
+    assert (1, "pam-env-tmp", "high") in pairs
+    assert (3, "pam-tally2", "low") in pairs
+    assert (4, "weak-crypt", "low") in pairs
+    assert (5, "weak-deny", "medium") in pairs
+    assert (6, "invalid-deny", "low") in pairs
+    assert not any(line in {2, 7} for line, _, _ in pairs)
+    env_message = next(f.message for f in result.findings if f.code == "pam-env-tmp")
+    assert "/tmp/env" in env_message
+
+
+def test_binary_pam_file_is_rejected(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    binary = tmp_path / "binary"
+    binary.write_bytes(b"\xff\xfe\x00auth required pam_permit.so")
+    with pytest.raises(PamAuditError, match="not valid UTF-8"):
+        audit_target(str(binary))
+    assert main([str(binary)]) == 1
+    assert "not valid UTF-8" in capsys.readouterr().err
+
+
+def test_fuzz_random_pam_text_never_crashes() -> None:
+    import random
+
+    rng = random.Random(2026)
+    alphabet = "abc .@[]=_/0123456789\t\n#-"
+    for _ in range(300):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 220)))
+        audit = audit_text(text, "fuzz", "fuzz")
+        assert all(finding.service == "fuzz" for finding in audit.findings)

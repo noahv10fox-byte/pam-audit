@@ -7,6 +7,14 @@ from pathlib import Path
 
 VALID_TYPES = {"auth", "account", "password", "session"}
 SEVERITY_RANK: dict[str, int] = {"high": 0, "medium": 1, "low": 2}
+PAM_EXEC_OPTIONS = {
+    "seteuid": None,
+    "quiet": None,
+    "quiet_log": None,
+    "stdout": None,
+    "stderr": None,
+}
+TMP_PREFIXES = ("/tmp/", "/var/tmp/", "/dev/shm/")
 
 
 class PamAuditError(ValueError):
@@ -125,6 +133,17 @@ def parse_rules(text: str, service: str) -> tuple[list[PamRule], list[Finding]]:
     return rules, findings
 
 
+def _pam_exec_command(args: tuple[str, ...]) -> str:
+    """Return the command argument of pam_exec.so, skipping its options."""
+
+    for arg in args:
+        lower = arg.lower()
+        if lower in PAM_EXEC_OPTIONS or lower.startswith(("log=", "type=")):
+            continue
+        return arg
+    return ""
+
+
 def _check_rule(rule: PamRule) -> list[Finding]:
     if rule.kind == "@include":
         return []
@@ -141,28 +160,51 @@ def _check_rule(rule: PamRule) -> list[Finding]:
     elif name == "pam_rootok.so":
         add("low", "pam-rootok", "pam_rootok.so allows UID 0 without a password")
     elif name == "pam_exec.so":
-        command = next((arg for arg in rule.args if not arg.startswith("-")), "")
-        if command.startswith(("/tmp/", "/var/tmp/", "/dev/shm/")):
+        command = _pam_exec_command(rule.args)
+        if command.startswith(TMP_PREFIXES):
             add(
                 "high",
                 "pam-exec-tmp",
                 f"pam_exec.so runs a command from a temporary path: {command}",
             )
+        elif not command:
+            add("medium", "pam-exec", "pam_exec.so has no command argument")
         else:
             add("medium", "pam-exec", "pam_exec.so runs an external program")
+    elif name == "pam_env.so":
+        if "user_readenv=1" in args_set or "user_readenv=yes" in args_set:
+            add(
+                "medium",
+                "pam-env-user-readenv",
+                "pam_env.so reads ~/.pam_environment, which lets users change PAM "
+                "environment variables",
+            )
+        for arg in rule.args:
+            if arg.lower().startswith("envfile=") and ":" in arg:
+                for candidate in arg.split("=", 1)[1].split(":"):
+                    if candidate.startswith(TMP_PREFIXES):
+                        add(
+                            "high",
+                            "pam-env-tmp",
+                            f"pam_env.so loads an environment file from a temporary path: "
+                            f"{candidate}",
+                        )
+                        break
     elif name == "pam_debug.so":
         add("medium", "pam-debug", "pam_debug.so is loaded in the stack")
-    elif name == "pam_tally2.so":
+    elif name in {"pam_tally2.so", "pam_tally.so"}:
         add(
             "low",
             "pam-tally2",
-            "legacy pam_tally2.so lockout module is loaded; prefer pam_faillock.so",
+            f"legacy {name} lockout module is loaded; prefer pam_faillock.so",
         )
     elif name == "pam_unix.so":
         if "nullok" in args_set or "nullok_secure" in args_set:
             add("high", "nullok", "pam_unix.so allows blank passwords (nullok)")
         if "md5" in args_set:
             add("medium", "md5", "pam_unix.so enables MD5 password hashing (md5)")
+        if "bigcrypt" in args_set or "crypt" in args_set:
+            add("low", "weak-crypt", "pam_unix.so enables legacy DES/bigcrypt hashing")
     elif name == "pam_pwquality.so":
         for arg in rule.args:
             lower = arg.lower()
@@ -184,6 +226,26 @@ def _check_rule(rule: PamRule) -> list[Finding]:
                     "weak-minlen",
                     f"pam_pwquality.so minlen={value} is below 8",
                 )
+    elif name == "pam_faillock.so":
+        for arg in rule.args:
+            lower = arg.lower()
+            if lower.startswith("deny="):
+                raw_value = arg.split("=", 1)[1]
+                try:
+                    deny = int(raw_value)
+                except ValueError:
+                    add(
+                        "low",
+                        "invalid-deny",
+                        f"pam_faillock.so has a non-numeric deny value: {raw_value}",
+                    )
+                    continue
+                if deny <= 0:
+                    add(
+                        "medium",
+                        "weak-deny",
+                        f"pam_faillock.so deny={deny} disables account lockout",
+                    )
     if "nullok" in args_set and name != "pam_unix.so":
         add("high", "nullok", f"{name} is configured with nullok, which allows blank passwords")
     return found
@@ -205,9 +267,13 @@ def audit_text(text: str, service: str, path: str) -> FileAudit:
 
 def _read_file(path: Path) -> FileAudit:
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        data = path.read_bytes()
     except OSError as exc:
         raise PamAuditError(f"cannot read {path}: {exc.strerror or exc}") from exc
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise PamAuditError(f"cannot read {path}: not valid UTF-8 text") from exc
     return audit_text(text, path.name, str(path))
 
 

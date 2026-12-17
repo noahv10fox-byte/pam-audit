@@ -4,13 +4,14 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-_Version: 0.1.0_
+_Version: 0.2.0_
 
-`pam-audit` reads Linux-PAM configuration files offline and reports weak
-modules, risky options and malformed lines. It accepts one service file or a
-directory such as `/etc/pam.d`, and each regular file in a directory is
-audited separately. It emits text or JSON and uses only the Python standard
-library.
+`pam-audit` reads PAM configuration files offline and reports risky stacks:
+`pam_permit.so`, blank-password `nullok`, MD5 and legacy hashing,
+short password policies, disabled faillock lockout, temporary-path commands
+and environment files, `pam_exec.so` and `pam_debug.so` usage, legacy
+`pam_tally2.so`/`pam_tally.so` and malformed lines. It audits one file or a
+whole directory such as `/etc/pam.d`.
 
 ## Installation
 
@@ -19,105 +20,108 @@ python -m pip install -e .
 pam-audit --version
 ```
 
-Development dependencies:
+## Showcase
 
-```sh
-python -m pip install -e ".[dev]"
-```
-
-## Example
-
-With a sample PAM service file named `demo-pam`:
+Input (`demo`):
 
 ```text
-# demo PAM config
+# weak sample
 auth       required     pam_permit.so
+auth       sufficient   /usr/bin/../lib/security/pam_rootok.so
 auth       [success=1 default=ignore] pam_unix.so nullok md5
 password   requisite    pam_pwquality.so minlen=6
+password   required     pam_unix.so nullok_secure
 session    optional     pam_exec.so /tmp/helper.sh
+account    required     pam_debug.so
+account    required     pam_tally2.so
+@include common-auth
 ```
 
-running the tool prints:
+Run:
 
-```text
-$ pam-audit demo-pam
-target: demo-pam
+```console
+$ pam-audit demo
+target: demo
 files: 1
-rules: 4
-findings: 5
-  [high] demo-pam:2 pam-permit: pam_permit.so allows access without credential checks
-  [high] demo-pam:3 nullok: pam_unix.so allows blank passwords (nullok)
-  [high] demo-pam:5 pam-exec-tmp: pam_exec.so runs a command from a temporary path: /tmp/helper.sh
-  [medium] demo-pam:3 md5: pam_unix.so enables MD5 password hashing (md5)
-  [medium] demo-pam:4 weak-minlen: pam_pwquality.so minlen=6 is below 8
+rules: 9
+findings: 9
+  [high] demo:2 pam-permit: pam_permit.so allows access without credential checks
+  [high] demo:4 nullok: pam_unix.so allows blank passwords (nullok)
+  [high] demo:6 nullok: pam_unix.so allows blank passwords (nullok)
+  [high] demo:7 pam-exec-tmp: pam_exec.so runs a command from a temporary path: /tmp/helper.sh
+  [medium] demo:4 md5: pam_unix.so enables MD5 password hashing (md5)
+  [medium] demo:5 weak-minlen: pam_pwquality.so minlen=6 is below 8
+  [medium] demo:8 pam-debug: pam_debug.so is loaded in the stack
+  [low] demo:3 pam-rootok: pam_rootok.so allows UID 0 without a password
+  [low] demo:9 pam-tally2: legacy pam_tally2.so lockout module is loaded; prefer pam_faillock.so
 ```
 
-Emit JSON:
+Directory audit, JSON and CI gate:
 
 ```sh
+pam-audit /etc/pam.d
 pam-audit /etc/pam.d --json
+pam-audit /etc/pam.d/sshd --strict
 ```
 
-The JSON object contains `target`, `files` (each with `path`, `service`,
-`rules` and `findings`), a `summary` and a flat `findings` list.
+- A directory audits every regular, non-hidden file directly inside it and
+  uses the file name as the service name. Subdirectories are ignored.
+- `--strict` exits with status 2 when there are findings, 1 on read or
+  encoding errors and 0 when clean.
+- JSON output contains `target`, `files` (path, service, parsed `rules` and
+  per-file `findings`), `summary` (files, rules, findings, severity counts)
+  and a flat `findings` list.
+- Input must be valid UTF-8; binary files are rejected with an error.
 
-Use `--strict` to return exit status 2 when the audit has findings:
+## Checks
 
-```sh
-pam-audit /etc/pam.d --strict
-```
-
-## What is checked
-
-- **Parsing**: blank lines and lines whose first non-space character is `#` are
-  ignored. A rule has a type (`auth`, `account`, `password`, `session`) or
-  `@include`, a control field (including bracketed controls such as
-  `[success=1 default=ignore]`), a module path and optional arguments.
-  Malformed lines are reported as `malformed-line` (medium).
-- **`pam_permit.so`** (high): allows access without credential checks.
-- **`pam_unix.so`**:
-  - `nullok` or `nullok_secure` (high): allows blank passwords.
-  - `md5` (medium): enables MD5 password hashing.
-- **Other modules with `nullok`** (high): treated as allowing blank passwords.
-- **`pam_pwquality.so`**: `minlen=N` below 8 is medium; a non-numeric
-  `minlen` value is low.
-- **`pam_exec.so`**: medium, or high when the command path is under `/tmp`,
-  `/var/tmp` or `/dev/shm`.
-- **`pam_debug.so`** (medium): debug module loaded in the stack.
-- **`pam_rootok.so`** (low): allows UID 0 without a password.
-- **`pam_tally2.so`** (low): legacy lockout module; `pam_faillock.so` is
-  preferred.
-- **Module matching**: the basename of the module path is used, so
-  `/lib/x86_64-linux-gnu/security/pam_unix.so` matches `pam_unix.so`.
-- **Includes**: `@include service` lines are parsed as include rules and are
-  not followed.
-
-Findings are ordered by severity (high, medium, low), then service, line and
-code.
+- **Blank passwords**: `nullok` or `nullok_secure` anywhere is `high`
+  (`nullok`).
+- **Module rules**:
+  - `pam_permit.so` is `high` (`pam-permit`); `pam_rootok.so` is `low`
+    (`pam-rootok`); `pam_debug.so` is `medium` (`pam-debug`).
+  - `pam_exec.so` inspects the command argument after skipping its options
+    (`seteuid`, `quiet`, `quiet_log`, `stdout`, `stderr`, `log=`, `type=`).
+    A command under `/tmp/`, `/var/tmp/` or `/dev/shm/` is `high`
+    (`pam-exec-tmp`), another command is `medium` (`pam-exec`) and a missing
+    command is `medium` (`pam-exec`).
+  - `pam_env.so` with `user_readenv=1` (or `yes`) is `medium`
+    (`pam-env-user-readenv`); an `envfile=` list that includes a temporary
+    path is `high` (`pam-env-tmp`).
+  - `pam_unix.so`: `nullok`/`nullok_secure` (`high`), `md5` (`medium`),
+    `bigcrypt`/`crypt` (`low`, `weak-crypt`).
+  - `pam_pwquality.so`: `minlen` below 8 is `medium` (`weak-minlen`); a
+    non-numeric value is `low` (`invalid-minlen`).
+  - `pam_faillock.so`: `deny=` at or below 0 is `medium` (`weak-deny`); a
+    non-numeric value is `low` (`invalid-deny`).
+  - `pam_tally2.so` and `pam_tally.so` are `low` (`pam-tally2`).
+- **Syntax**: unknown PAM types, too few fields, malformed `@include`,
+  unterminated `[...]` controls and missing modules are `medium`
+  (`malformed-line`). Bracket controls with spaces are parsed as one control.
+- **Arguments**: other modules given `nullok` are reported as `high`
+  (`nullok`).
 
 ## Limits
 
-- This is a static text audit. It does not execute PAM, test authentication,
-  or prove the effective stack works.
-- `@include` and other include mechanisms are not resolved. When auditing a
-  directory, every file is checked on its own, and cross-file policy problems
-  are not reported.
-- The parser handles one rule per physical line. Backslash line continuations
-  are not supported. Comments must start at the beginning of a line; inline
-  comments are not stripped and can create extra arguments or malformed lines.
-- The control field is parsed but control flow is not analyzed. Contradictory
-  stacks, unreachable rules and side effects are not detected.
-- Module paths are not resolved or checked for existence, permissions or
-  writable directories. Only the rules listed above are checked.
-- External configuration such as `pwquality.conf`, `faillock.conf`,
-  `pam_unix.conf`, `/etc/security/limits.conf` and password hashes is not read.
-- In directory mode, only regular files directly inside the directory are
-  read, hidden files are skipped and subdirectories are ignored. Binary or
-  non-UTF-8 files are read with replacement characters.
-- The `pam_exec.so` temporary-path check is a simple prefix match. It does not
-  inspect the command's arguments, file ownership or writability.
-- `--strict` returns status 2 for any finding, including low-severity ones.
-  It returns 0 when the audit has no findings and 1 for input errors.
+- This is a static review of PAM text, not a live authentication test. It does
+  not resolve `@include` files, so rules pulled in from `common-auth`,
+  `common-password` and similar files are only audited when those files are
+  present in the audited directory or given directly.
+- Argument parsing is a token split; quoted arguments containing spaces are
+  not supported, and PAM does not use shell quoting anyway.
+- The module and argument lists are fixed. Site-specific modules, LDAP/SSSD
+  settings, `pam_faillock` timers and the actual control flow (jumps, resets,
+  substacks) are not evaluated. A `sufficient pam_unix.so` line can still be
+  bypassed by order; this tool does not model stack order.
+- Control values such as `optional`, `sufficient` or `[default=done]` are
+  parsed but not judged on their own; findings come from modules and
+  arguments.
+- Password quality rules are not simulated; `minlen` and lockout values are
+  compared against fixed thresholds.
+- Directory audits are one level deep, skip hidden files and follow file
+  symlinks only as regular files. Input must be UTF-8 with no size limit.
+- All output is advisory and should be reviewed by an administrator before
+  changing authentication configuration.
 
 ## Development
 
