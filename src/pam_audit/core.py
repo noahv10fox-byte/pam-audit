@@ -169,6 +169,12 @@ def _check_rule(rule: PamRule) -> list[Finding]:
             )
         elif not command:
             add("medium", "pam-exec", "pam_exec.so has no command argument")
+        elif not command.startswith("/"):
+            add(
+                "medium",
+                "pam-exec-relative",
+                f"pam_exec.so runs a command by relative path: {command}",
+            )
         else:
             add("medium", "pam-exec", "pam_exec.so runs an external program")
     elif name == "pam_env.so":

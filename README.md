@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-_Version: 0.2.0_
+_Version: 0.3.0_
 
 `pam-audit` reads PAM configuration files offline and reports risky stacks:
 `pam_permit.so`, blank-password `nullok`, MD5 and legacy hashing,
@@ -101,6 +101,32 @@ pam-audit /etc/pam.d/sshd --strict
 - **Arguments**: other modules given `nullok` are reported as `high`
   (`nullok`).
 
+## CI integration (0.3.0)
+
+The audit can run as a CI gate:
+
+```sh
+# SARIF 2.1.0 for code scanning dashboards
+pam-audit /etc/pam.d --format sarif > pam-audit.sarif
+
+# Gate only on high findings, hide low findings from reports
+pam-audit /etc/pam.d --fail-on high --min-severity medium
+
+# Accept current findings, then fail only on new ones
+pam-audit /etc/pam.d --write-baseline baseline.json
+pam-audit /etc/pam.d --baseline baseline.json --fail-on medium
+
+# Suppress accepted findings with a code and an optional path glob
+printf 'weak-setting sysctl.d/*\n' > .auditignore
+pam-audit /etc/pam.d --ignore .auditignore --fail-on high
+```
+
+`--fail-on` accepts `none`, `low`, `medium` or `high`; `--strict` still means
+"fail on any finding". `--format` accepts `text`, `json` or `sarif`, and
+`--json` remains an alias for JSON. Baseline files store stable fingerprints
+built from the rule code and message, not line numbers. `.auditignore` lines
+use `<code> [path-glob]` and `#` comments.
+
 ## Limits
 
 - This is a static review of PAM text, not a live authentication test. It does
@@ -122,6 +148,9 @@ pam-audit /etc/pam.d/sshd --strict
   symlinks only as regular files. Input must be UTF-8 with no size limit.
 - All output is advisory and should be reviewed by an administrator before
   changing authentication configuration.
+
+- - Included files are not followed; run the tool on the directory when a service
+  uses `@include` and you need the included stack checked separately.
 
 ## Development
 
